@@ -1,0 +1,21 @@
+[Unit]
+Description=Pantau SSH masuk dan SSH keluar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/sbin/notip
+WorkingDirectory=/var/lib/notip
+User=root
+Group=root
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+StateDirectory=notip
+LogsDirectory=notip
+ConfigurationDirectory=notip
+
+[Install]
+WantedBy=multi-user.target

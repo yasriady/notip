@@ -1,0 +1,13 @@
+{
+  "log_file": "/var/log/notip/notip.log",
+  "poll_seconds": 1,
+  "failed_window_seconds": 600,
+  "max_log_bytes": 10485760,
+  "log_backups": 5,
+  "auth_log": "/var/log/auth.log",
+  "ntfy": {
+    "enabled": true,
+    "server": "https://ntfy.sh",
+    "retries": 3
+  }
+}
