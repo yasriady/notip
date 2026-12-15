@@ -22,6 +22,31 @@ if [[ ! -f /etc/notip/config.json ]]; then
   install -m 0640 "$ROOT/config.json" /etc/notip/config.json
 else
   echo "Config yang sudah ada tidak ditimpa: /etc/notip/config.json"
+  python3 - "$ROOT/config.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+installed = Path("/etc/notip/config.json")
+source = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+data = json.loads(installed.read_text(encoding="utf-8"))
+changed = False
+if not isinstance(data.get("notip"), dict):
+    legacy = data.get("ntfy") if isinstance(data.get("ntfy"), dict) else {}
+    notip = dict(source.get("notip") or {})
+    if "enabled" in legacy:
+        notip["enabled"] = legacy["enabled"]
+    if "retries" in legacy:
+        notip["retries"] = legacy["retries"]
+    data["notip"] = notip
+    changed = True
+if "ntfy" in data:
+    data.pop("ntfy", None)
+    changed = True
+if changed:
+    installed.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print("Config diarahkan ke server Notip.")
+PY
 fi
 
 if [[ ! -f /var/lib/notip/auth.offset && -f /var/lib/checklah/auth.offset ]]; then
@@ -41,4 +66,6 @@ echo
 echo "Program: /usr/sbin/notip"
 echo "Config:  /etc/notip/config.json"
 echo "Log:     /var/log/notip/notip.log"
-echo "Topik ntfy: $(hostname -s)"
+echo "Server Notip: $(python3 -c 'import json; print(json.load(open("/etc/notip/config.json")).get("notip", {}).get("server", "https://www.notip.web.id"))')"
+echo "Topik Notip: $(hostname -s)"
+echo "Langganan topik itu di aplikasi Notip."

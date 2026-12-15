@@ -9,7 +9,9 @@ SSH masuk dibaca dari /var/log/auth.log, atau dari journal systemd bila
 berkas itu tidak ada. SSH keluar dideteksi dari proses ssh, scp, dan sftp
 beserta soket TCP-nya, pada port tujuan mana pun.
 
-Alert dikirim sebagai notifikasi ntfy. Nama topiknya adalah hostname server ini.
+Alert dikirim ke server Notip lewat POST /api/v1/messages.
+Nama topiknya adalah hostname singkat server ini. Aplikasi Android
+Notip yang berlangganan topik itu akan menerima notifikasinya.
 
 Program terpasang di /usr/sbin/notip.
 Config: /etc/notip/config.json
@@ -60,12 +62,20 @@ DEFAULT_CONFIG: dict = {
     "max_log_bytes": 10 * 1024 * 1024,
     "log_backups": 5,
     "auth_log": "/var/log/auth.log",
-    "ntfy": {
+    "notip": {
         "enabled": True,
-        "server": "https://ntfy.sh",
+        "server": "https://www.notip.web.id",
         "retries": 3,
+        "topic": "",
     },
 }
+
+NOTIP_DEFAULT_SERVER = "https://www.notip.web.id"
+MAX_NOTIP_TITLE = 200
+MAX_NOTIP_BODY = 4096
+MAX_NOTIP_TAGS = 8
+RE_NOTIP_TOPIC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RE_NOTIP_TAG = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # OpenSSH 10 memecah daemon menjadi sshd, sshd-auth, dan sshd-session.
 RE_SSHD_LINE = re.compile(
@@ -92,19 +102,40 @@ def load_config(path: Path) -> dict:
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
     cfg = dict(DEFAULT_CONFIG)
-    ntfy = dict(DEFAULT_CONFIG["ntfy"])
-    if isinstance(data.get("ntfy"), dict):
-        ntfy.update(data["ntfy"])
+    notip = dict(DEFAULT_CONFIG["notip"])
+    if isinstance(data.get("notip"), dict):
+        notip.update(data["notip"])
+    elif isinstance(data.get("ntfy"), dict):
+        # Config lama masih memakai blok ntfy. Ambil saklar dan jumlah ulanginya,
+        # tetapi arahkan pengiriman ke server Notip.
+        legacy = data["ntfy"]
+        if "enabled" in legacy:
+            notip["enabled"] = legacy["enabled"]
+        if "retries" in legacy:
+            notip["retries"] = legacy["retries"]
+        if legacy.get("topic"):
+            notip["topic"] = legacy["topic"]
     for key, value in data.items():
-        if key != "ntfy":
+        if key not in {"ntfy", "notip"}:
             cfg[key] = value
-    ntfy["server"] = str(ntfy.get("server") or "https://ntfy.sh").rstrip("/")
-    ntfy["topic"] = ntfy_topic()
-    cfg["ntfy"] = ntfy
+    notip["server"] = _notip_server(notip.get("server"))
+    notip["retries"] = max(1, int(notip.get("retries") or 3))
+    notip["topic"] = str(notip.get("topic") or "").strip()
+    cfg["notip"] = notip
     cfg["log_file"] = str(_abs(cfg["log_file"]))
     cfg["poll_seconds"] = max(0.2, float(cfg["poll_seconds"]))
     cfg["failed_window_seconds"] = max(1, float(cfg["failed_window_seconds"]))
     return cfg
+
+
+def _notip_server(value: object) -> str:
+    server = str(value or "").strip().rstrip("/")
+    lowered = server.lower()
+    if not server or "ntfy.sh" in lowered:
+        return NOTIP_DEFAULT_SERVER
+    if not (lowered.startswith("https://") or lowered.startswith("http://")):
+        return NOTIP_DEFAULT_SERVER
+    return server
 
 
 def _abs(value: str) -> Path:
@@ -522,68 +553,136 @@ class FailureMailer:
         return {"subject": _subject(subject), "body": body, "priority": priority, "tags": tags}
 
 
-_NTFY_PRIORITY = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5}
+_NOTIP_PRIORITY = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5}
 
 
-def ntfy_topic() -> str:
-    """Topik ntfy mengikuti hostname singkat. Karakter di luar aturan ntfy diganti."""
-    raw = (HOST or "notip").split(".")[0].strip()
-    topic = re.sub(r"[^A-Za-z0-9_-]", "-", raw).strip("-")[:64]
-    return topic or "notip"
+def notip_topic(cfg: dict | None = None) -> str:
+    """Topik Notip mengikuti hostname singkat, atau nama di config.
+
+    Aturan server: diawali huruf atau angka, lalu huruf, angka, titik,
+    garis bawah, atau tanda hubung, paling panjang 64 karakter.
+    """
+    configured = ""
+    if cfg:
+        configured = str((cfg.get("notip") or {}).get("topic") or "").strip()
+    raw = configured or (HOST or "notip").split(".")[0].strip()
+    topic = re.sub(r"[^A-Za-z0-9._-]", "-", raw).strip(".-_")
+    if not topic or not topic[0].isalnum():
+        topic = "notip"
+    topic = topic[:64]
+    return topic if RE_NOTIP_TOPIC.fullmatch(topic) else "notip"
 
 
-def ntfy_ready(cfg: dict) -> bool:
-    ntfy = cfg.get("ntfy") or {}
-    if not ntfy.get("enabled", True):
+def notip_ready(cfg: dict) -> bool:
+    notip = cfg.get("notip") or {}
+    if not notip.get("enabled", True):
         return False
-    return bool(ntfy_topic())
+    return bool(notip_topic(cfg) and notip.get("server"))
 
 
-def ntfy_send(ntfy_cfg: dict, item: dict) -> None:
-    payload = {
-        "topic": ntfy_topic(),
-        "title": item["subject"],
-        "message": item["body"],
-        "priority": _NTFY_PRIORITY.get(str(item.get("priority") or "high"), 4),
-        "tags": [str(item.get("tags") or "warning")],
+def notip_priority(value: object) -> int:
+    if isinstance(value, bool):
+        return 4
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return min(5, max(1, number))
+    return _NOTIP_PRIORITY.get(str(value or "high").lower(), 4)
+
+
+def notip_tags(value: object) -> list[str]:
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(",")]
+    elif isinstance(value, list):
+        parts = [str(part).strip() for part in value]
+    else:
+        parts = []
+    tags = ["ssh"]
+    for part in parts:
+        tag = re.sub(r"[^A-Za-z0-9_-]", "-", part).strip("-")[:32]
+        if tag and RE_NOTIP_TAG.fullmatch(tag) and tag not in tags:
+            tags.append(tag)
+        if len(tags) >= MAX_NOTIP_TAGS:
+            break
+    return tags
+
+
+def notip_payload(cfg: dict, item: dict) -> dict:
+    title = _subject(str(item.get("subject") or ""))[:MAX_NOTIP_TITLE]
+    body = str(item.get("body") or "").strip() or title or "Notifikasi notip"
+    return {
+        "topic": notip_topic(cfg),
+        "title": title or None,
+        "body": body[:MAX_NOTIP_BODY],
+        "priority": notip_priority(item.get("priority")),
+        "tags": notip_tags(item.get("tags") or "warning"),
+        "sender": HOST,
     }
+
+
+def notip_send(notip_cfg: dict, item: dict, cfg: dict) -> str:
+    payload = notip_payload(cfg, item)
+    if payload["title"] is None:
+        payload.pop("title")
     request = urllib.request.Request(
-        ntfy_cfg["server"].rstrip("/") + "/",
+        notip_cfg["server"].rstrip("/") + "/api/v1/messages",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "notip-monitor/1.00",
+        },
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=20) as response:
-        response.read()
+        raw = response.read().decode("utf-8", errors="replace")
+        if response.status < 200 or response.status >= 300:
+            raise RuntimeError(f"HTTP {response.status}")
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("respons Notip bukan JSON") from exc
+    message_id = str(decoded.get("id") or "").strip() if isinstance(decoded, dict) else ""
+    if not message_id:
+        raise RuntimeError("server Notip tidak mengembalikan id")
+    return message_id
 
 
-def deliver(cfg: dict, item: dict, stop: threading.Event) -> None:
-    ntfy_cfg = cfg["ntfy"]
-    if not ntfy_cfg.get("enabled", True):
-        return
-    if not ntfy_ready(cfg):
-        return
-    retries = 1 if stop.is_set() else int(ntfy_cfg.get("retries", 3))
+def deliver(cfg: dict, item: dict, stop: threading.Event) -> bool:
+    notip_cfg = cfg["notip"]
+    if not notip_cfg.get("enabled", True):
+        return False
+    if not notip_ready(cfg):
+        return False
+    retries = 1 if stop.is_set() else int(notip_cfg.get("retries", 3))
     last = "gagal"
     for attempt in range(retries):
         try:
-            ntfy_send(ntfy_cfg, item)
-            write_event({"dir": "sys", "event": "ntfy_sent", "subject": item["subject"]})
-            return
+            message_id = notip_send(notip_cfg, item, cfg)
+            write_event(
+                {
+                    "dir": "sys",
+                    "event": "notip_sent",
+                    "subject": item["subject"],
+                    "id": message_id,
+                    "topic": notip_topic(cfg),
+                }
+            )
+            return True
         except urllib.error.HTTPError as exc:
             last = f"HTTP {exc.code}"
         except Exception as exc:
-            last = exc.__class__.__name__
+            last = f"{exc.__class__.__name__}: {exc}"
         if attempt + 1 < retries:
             stop.wait(min(2**attempt, 5))
     write_event(
         {
             "dir": "sys",
-            "event": "ntfy_failed",
+            "event": "notip_failed",
             "subject": item["subject"],
             "message": last[:300],
         }
     )
+    return False
 
 
 class JournalHandle:
@@ -935,7 +1034,7 @@ def notify_loop(cfg: dict, mailq: queue.Queue, stop: threading.Event) -> None:
             write_event(
                 {
                     "dir": "sys",
-                    "event": "ntfy_failed",
+                    "event": "notip_failed",
                     "subject": str(item.get("subject", ""))[:200],
                     "message": str(exc)[:300],
                 }
@@ -976,7 +1075,7 @@ def acquire_lock():
 
 
 def notify_ready(cfg: dict) -> bool:
-    return ntfy_ready(cfg)
+    return notip_ready(cfg)
 
 
 def run(cfg: dict) -> int:
@@ -1001,8 +1100,9 @@ def run(cfg: dict) -> int:
         {
             "dir": "sys",
             "event": "started",
-            "ntfy": "ready" if notify_ready(cfg) else "disabled",
-            "topic": ntfy_topic(),
+            "notip": "ready" if notify_ready(cfg) else "disabled",
+            "server": cfg["notip"]["server"],
+            "topic": notip_topic(cfg),
             "pid": os.getpid(),
         }
     )
@@ -1046,26 +1146,34 @@ def run(cfg: dict) -> int:
     return 1
 
 
-def test_ntfy(cfg: dict) -> int:
+def test_notip(cfg: dict) -> int:
     global _config
     _config = cfg
-    Path(cfg["log_file"]).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        Path(cfg["log_file"]).parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     if not notify_ready(cfg):
-        print("Notifikasi ntfy dimatikan di config.json", file=sys.stderr)
+        print("Notifikasi Notip dimatikan di config.json", file=sys.stderr)
         return 1
+    topic = notip_topic(cfg)
     item = {
-        "subject": f"[notip {HOST}] Percobaan ntfy",
+        "subject": f"[notip {HOST}] Percobaan Notip",
         "body": (
             "Ini notifikasi percobaan dari notip.\n\n"
             f"Server: {HOST}\n"
             f"Waktu: {now_iso()}\n"
-            "Bila pesan ini sampai di ponsel, pengiriman alert sudah benar.\n"
+            f"Topik: {topic}\n"
+            "Bila pesan ini sampai di aplikasi Notip, pengiriman alert sudah benar.\n"
         ),
         "priority": "high",
         "tags": "white_check_mark",
     }
-    deliver(cfg, item, threading.Event())
-    print("Notifikasi percobaan diproses. Lihat /var/log/notip/notip.log")
+    if not deliver(cfg, item, threading.Event()):
+        print("Notifikasi percobaan gagal dikirim. Lihat pesan di atas.", file=sys.stderr)
+        return 1
+    print(f"Notifikasi percobaan dikirim ke {cfg['notip']['server']} topik {topic}")
+    print("Langganan topik itu di aplikasi Notip.")
     return 0
 
 
@@ -1256,9 +1364,21 @@ def self_test() -> int:
     pk_due = mailer.flush()
     check("publickey-summary", len(pk_due) == 1 and "publickey" in pk_due[0]["subject"])
 
-    check("ntfy-topic-hostname", ntfy_topic() == re.sub(r"[^A-Za-z0-9_-]", "-", HOST.split(".")[0]).strip("-")[:64])
-    check("ntfy-ready", ntfy_ready({"ntfy": {"enabled": True}}) is True)
-    check("ntfy-disabled", ntfy_ready({"ntfy": {"enabled": False}}) is False)
+    check("notip-topic-hostname", notip_topic() == re.sub(r"[^A-Za-z0-9._-]", "-", HOST.split(".")[0]).strip(".-_")[:64])
+    check("notip-ready", notip_ready({"notip": {"enabled": True, "server": NOTIP_DEFAULT_SERVER}}) is True)
+    check("notip-disabled", notip_ready({"notip": {"enabled": False, "server": NOTIP_DEFAULT_SERVER}}) is False)
+    check("notip-legacy-server", _notip_server("https://ntfy.sh") == NOTIP_DEFAULT_SERVER)
+    sample = notip_payload(
+        {"notip": {"topic": ""}},
+        {"subject": "SSH masuk", "body": "uji", "priority": "urgent", "tags": "warning"},
+    )
+    check(
+        "notip-payload",
+        sample["topic"] == notip_topic()
+        and sample["priority"] == 5
+        and sample["tags"] == ["ssh", "warning"]
+        and sample["body"] == "uji",
+    )
 
     if failures:
         print(f"{len(failures)} gagal: {', '.join(failures)}")
@@ -1270,7 +1390,7 @@ def self_test() -> int:
 def default_config_path() -> Path:
     system = CONFIG_DIR / "config.json"
     local = BASE / "config.json"
-    if system.is_file():
+    if system.is_file() and os.access(system, os.R_OK):
         return system
     if local.is_file():
         return local
@@ -1281,7 +1401,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Daemon pemantau SSH masuk dan SSH keluar")
     parser.add_argument("--config", default=str(default_config_path()))
     parser.add_argument("--self-test", action="store_true", help="uji parser lalu keluar")
-    parser.add_argument("--test-ntfy", action="store_true", help="kirim satu notifikasi percobaan")
+    parser.add_argument("--test-notip", "--test-ntfy", dest="test_notip", action="store_true", help="kirim satu notifikasi percobaan")
     return parser.parse_args()
 
 
@@ -1293,8 +1413,8 @@ def main() -> int:
     if args.self_test:
         return self_test()
     cfg = load_config(Path(args.config))
-    if args.test_ntfy:
-        return test_ntfy(cfg)
+    if args.test_notip:
+        return test_notip(cfg)
     if os.geteuid() != 0:
         print(
             "notip harus dijalankan sebagai root agar dapat membaca log SSH dan proses semua pengguna.",

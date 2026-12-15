@@ -5,9 +5,10 @@
   "max_log_bytes": 10485760,
   "log_backups": 5,
   "auth_log": "/var/log/auth.log",
-  "ntfy": {
+  "notip": {
     "enabled": true,
-    "server": "https://ntfy.sh",
-    "retries": 3
+    "server": "https://www.notip.web.id",
+    "retries": 3,
+    "topic": ""
   }
 }
