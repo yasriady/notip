@@ -9,13 +9,16 @@ SSH masuk dibaca dari /var/log/auth.log, atau dari journal systemd bila
 berkas itu tidak ada. SSH keluar dideteksi dari proses ssh, scp, dan sftp
 beserta soket TCP-nya, pada port tujuan mana pun.
 
-Alert dikirim ke server Notip lewat POST /api/v1/messages.
-Nama topiknya adalah hostname singkat server ini. Aplikasi Android
-Notip yang berlangganan topik itu akan menerima notifikasinya.
+Alert dikirim ke server Notip lewat POST /api/v1/messages
+dengan Authorization: Bearer <token>. Token diambil dari
+environment NOTIP_PUBLISH_TOKEN dari file .env (biasanya
+/etc/notip/.env via systemd), atau sementara dari
+notip.publish_token di config.json.
 
 Program terpasang di /usr/sbin/notip.
 Config: /etc/notip/config.json
-Log: /var/log/notip/notip.log
+Env:    /etc/notip/.env  (NOTIP_PUBLISH_TOKEN, mode 0600)
+Log:    /var/log/notip/notip.log
 
 Jalankan sebagai root:
     sudo bash /home/dedy/notip/install.sh
@@ -67,6 +70,7 @@ DEFAULT_CONFIG: dict = {
         "server": "https://www.notip.web.id",
         "retries": 3,
         "topic": "",
+        "publish_token": "",
     },
 }
 
@@ -97,6 +101,29 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _read_dotenv_token(paths: list[Path]) -> str:
+    """Read NOTIP_PUBLISH_TOKEN from a simple KEY=VALUE .env file."""
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if not line.startswith("NOTIP_PUBLISH_TOKEN="):
+                    continue
+                value = line.split("=", 1)[1].strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+                    value = value[1:-1]
+                return value.strip()
+        except OSError:
+            continue
+    return ""
+
+
 def load_config(path: Path) -> dict:
     data: dict = {}
     if path.is_file():
@@ -121,6 +148,18 @@ def load_config(path: Path) -> dict:
     notip["server"] = _notip_server(notip.get("server"))
     notip["retries"] = max(1, int(notip.get("retries") or 3))
     notip["topic"] = str(notip.get("topic") or "").strip()
+    token = str(notip.get("publish_token") or "").strip()
+    if not token:
+        token = str(os.environ.get("NOTIP_PUBLISH_TOKEN") or "").strip()
+    if not token:
+        token = _read_dotenv_token(
+            [
+                CONFIG_DIR / ".env",
+                path.resolve().parent / ".env",
+                BASE / ".env",
+            ]
+        )
+    notip["publish_token"] = token
     cfg["notip"] = notip
     cfg["log_file"] = str(_abs(cfg["log_file"]))
     cfg["poll_seconds"] = max(0.2, float(cfg["poll_seconds"]))
@@ -577,7 +616,11 @@ def notip_ready(cfg: dict) -> bool:
     notip = cfg.get("notip") or {}
     if not notip.get("enabled", True):
         return False
-    return bool(notip_topic(cfg) and notip.get("server"))
+    return bool(
+        notip_topic(cfg)
+        and notip.get("server")
+        and str(notip.get("publish_token") or "").strip()
+    )
 
 
 def notip_priority(value: object) -> int:
@@ -623,12 +666,16 @@ def notip_send(notip_cfg: dict, item: dict, cfg: dict) -> str:
     payload = notip_payload(cfg, item)
     if payload["title"] is None:
         payload.pop("title")
+    token = str(notip_cfg.get("publish_token") or "").strip()
+    if not token:
+        raise RuntimeError("publish_token Notip belum diisi")
     request = urllib.request.Request(
         notip_cfg["server"].rstrip("/") + "/api/v1/messages",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
             "User-Agent": "notip-monitor/1.00",
         },
         method="POST",
@@ -1365,8 +1412,36 @@ def self_test() -> int:
     check("publickey-summary", len(pk_due) == 1 and "publickey" in pk_due[0]["subject"])
 
     check("notip-topic-hostname", notip_topic() == re.sub(r"[^A-Za-z0-9._-]", "-", HOST.split(".")[0]).strip(".-_")[:64])
-    check("notip-ready", notip_ready({"notip": {"enabled": True, "server": NOTIP_DEFAULT_SERVER}}) is True)
-    check("notip-disabled", notip_ready({"notip": {"enabled": False, "server": NOTIP_DEFAULT_SERVER}}) is False)
+    check(
+        "notip-ready",
+        notip_ready(
+            {
+                "notip": {
+                    "enabled": True,
+                    "server": NOTIP_DEFAULT_SERVER,
+                    "publish_token": "test-token",
+                }
+            }
+        )
+        is True,
+    )
+    check(
+        "notip-ready-needs-token",
+        notip_ready({"notip": {"enabled": True, "server": NOTIP_DEFAULT_SERVER}}) is False,
+    )
+    check(
+        "notip-disabled",
+        notip_ready(
+            {
+                "notip": {
+                    "enabled": False,
+                    "server": NOTIP_DEFAULT_SERVER,
+                    "publish_token": "test-token",
+                }
+            }
+        )
+        is False,
+    )
     check("notip-legacy-server", _notip_server("https://ntfy.sh") == NOTIP_DEFAULT_SERVER)
     sample = notip_payload(
         {"notip": {"topic": ""}},

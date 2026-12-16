@@ -11,6 +11,9 @@ User=root
 Group=root
 Restart=on-failure
 RestartSec=5
+# Publish token in /etc/notip/.env (mode 0600, root only):
+# NOTIP_PUBLISH_TOKEN=...
+EnvironmentFile=-/etc/notip/.env
 NoNewPrivileges=true
 PrivateTmp=true
 StateDirectory=notip
